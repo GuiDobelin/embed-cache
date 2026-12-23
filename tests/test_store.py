@@ -4,7 +4,7 @@ import time
 
 import pytest
 
-from embed_cache.store import EmbeddingCache, ModelStats, round_trip, text_hash
+from embed_cache.store import EmbeddingCache, ModelStats, text_hash
 
 
 def test_put_and_get_round_trip(db):
@@ -64,9 +64,14 @@ def test_reading_float64_rows_with_float32_cache(db):
         assert cache.get("m", "t") == [0.1]
 
 
-def test_round_trip_matches_storage():
-    assert round_trip([0.1, 0.2], "float32") == pytest.approx([0.1, 0.2], rel=1e-7)
-    assert round_trip([0.1, 0.2], "float64") == [0.1, 0.2]
+def test_put_returns_stored_values(db, tmp_path):
+    with EmbeddingCache(db) as cache:
+        stored = cache.put_many("m", [("a", [0.1, 0.2]), ("b", [0.3, 0.4])])
+        assert stored == cache.get_many("m", ["a", "b"])
+        assert stored[0] != [0.1, 0.2]
+        assert cache.put_many("m", []) == []
+    with EmbeddingCache(tmp_path / "d.sqlite", dtype="float64") as cache:
+        assert cache.put("m", "a", [0.1, 0.2]) == [0.1, 0.2]
 
 
 def test_rejects_bad_dtype(db):
@@ -127,6 +132,42 @@ def test_dimension_check_sees_rows_written_by_another_connection(db):
             second.put("m", "b", [1.0])
 
 
+def test_dimension_check_after_another_connection_refills_model(db):
+    with EmbeddingCache(db) as first, EmbeddingCache(db) as second:
+        first.put("m", "a", [1.0, 2.0])
+        second.delete(model="m")
+        second.put("m", "b", [1.0, 2.0, 3.0])
+        with pytest.raises(ValueError, match="same dimension"):
+            first.put("m", "c", [1.0, 2.0])
+        first.put("m", "c", [4.0, 5.0, 6.0])
+
+
+@pytest.mark.parametrize("text", [None, 1, b"bytes"])
+def test_lookup_rejects_non_string_text(db, text):
+    with EmbeddingCache(db) as cache, pytest.raises(TypeError, match="str"):
+        cache.get_many("m", ["ok", text])
+
+
+def test_creates_missing_parent_directories(tmp_path):
+    path = tmp_path / "nested" / "dir" / "cache.sqlite"
+    with EmbeddingCache(path) as cache:
+        cache.put("m", "t", [1.0])
+    assert path.exists()
+
+
+def test_open_error_names_the_path(tmp_path):
+    path = tmp_path / "not-a-db.sqlite"
+    path.write_bytes(b"this is not a sqlite database" * 100)
+    with pytest.raises(sqlite3.DatabaseError, match="not-a-db.sqlite"):
+        EmbeddingCache(path)
+
+
+def test_table_is_a_rowid_table(db):
+    EmbeddingCache(db).close()
+    with sqlite3.connect(db) as conn:
+        conn.execute("SELECT rowid FROM embeddings").fetchall()
+
+
 def test_lone_surrogates_are_hashable(db):
     text = "bad \udcff byte"
     with EmbeddingCache(db) as cache:
@@ -152,14 +193,19 @@ def test_models_reports_stats(db):
 
 def test_delete_by_model_and_age(db):
     with EmbeddingCache(db) as cache:
-        cache.put("a", "x", [1.0])
+        cache.put_many("a", [("x", [1.0]), ("y", [1.0])])
         cache.put("b", "x", [1.0])
-        assert cache.delete(model="a") == 1
+        cache.put("b", "old", [1.0])
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "UPDATE embeddings SET created_at = ? WHERE model = 'b' AND text_hash = ?",
+                (time.time() - 7200, text_hash("old")),
+            )
+        assert cache.delete(model="a") == 2
         assert cache.get("a", "x") is None
-        assert cache.delete(older_than=3600) == 0
-        time.sleep(0.01)
-        assert cache.delete(older_than=0) == 1
-        assert len(cache) == 0
+        assert cache.delete(older_than=3600) == 1
+        assert cache.get("b", "old") is None
+        assert cache.get("b", "x") == [1.0]
 
 
 def test_delete_all_then_new_dimension_allowed(db):
