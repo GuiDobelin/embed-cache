@@ -260,6 +260,20 @@ class EmbeddingCache:
             removed = self._conn.execute(sql, params).rowcount
         return removed
 
+    def vacuum(self) -> None:
+        """Rebuild the database file so space freed by :meth:`delete` is returned to the disk."""
+        with self._lock:
+            self._conn.execute("VACUUM")
+            # In WAL mode the rebuilt pages sit in the -wal file until a checkpoint copies them
+            # back; truncate it so the space is actually released now.
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    def disk_usage(self) -> int:
+        """Return the bytes the cache uses on disk, including its WAL file (0 in memory)."""
+        if self.path == ":memory:":
+            return 0
+        return sum(os.path.getsize(p) for p in (self.path, self.path + "-wal") if os.path.exists(p))
+
 
 def _check_text(text: str) -> None:
     if not isinstance(text, str):

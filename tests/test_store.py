@@ -263,3 +263,18 @@ def test_concurrent_threads(db):
 def test_repr(db):
     with EmbeddingCache(db) as cache:
         assert "float32" in repr(cache)
+
+
+def test_vacuum_shrinks_file_after_delete(db):
+    with EmbeddingCache(db) as cache:
+        cache.put_many("m", [(str(i), [float(i)] * 256) for i in range(500)])
+        before = cache.disk_usage()
+        assert before > 500 * 256 * 4
+        cache.delete()
+        cache.vacuum()
+        assert cache.disk_usage() < before / 10
+
+
+def test_disk_usage_in_memory():
+    with EmbeddingCache(":memory:") as cache:
+        assert cache.disk_usage() == 0
