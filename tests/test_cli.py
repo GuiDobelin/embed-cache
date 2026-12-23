@@ -1,5 +1,6 @@
 import argparse
 import json
+import sqlite3
 
 import pytest
 
@@ -121,7 +122,57 @@ def test_parse_age_rejects(text):
 
 
 @pytest.mark.parametrize(
-    "size, text", [(0, "0 B"), (1023, "1023 B"), (1536, "1.5 KiB"), (5 * 1024**3, "5.0 GiB")]
+    "size, text",
+    [
+        (0, "0 B"),
+        (1023, "1023 B"),
+        (1536, "1.5 KiB"),
+        (1024**2 - 1, "1.0 MiB"),
+        (1024**2 - 60_000, "965.4 KiB"),
+        (5 * 1024**3, "5.0 GiB"),
+        (5000 * 1024**3, "5000.0 GiB"),
+    ],
 )
 def test_format_bytes(size, text):
     assert format_bytes(size) == text
+
+
+def test_other_sqlite_database_is_rejected_and_untouched(tmp_path, capsys):
+    path = tmp_path / "app.db"
+    conn = sqlite3.connect(path)
+    with conn:
+        conn.execute("CREATE TABLE users (id INTEGER)")
+    conn.close()
+    before = path.read_bytes()
+    assert main(["stats", str(path)]) == 1
+    assert main(["clear", str(path), "--all"]) == 1
+    assert "not an embed-cache file" in capsys.readouterr().err
+    assert path.read_bytes() == before
+    assert not (tmp_path / "app.db-wal").exists()
+
+
+def test_path_with_uri_special_characters(tmp_path, capsys):
+    path = tmp_path / "odd ?#% name.sqlite"
+    EmbeddingCache(path).close()
+    assert main(["stats", str(path)]) == 0
+
+
+def test_stats_escapes_control_characters(db, capsys):
+    with EmbeddingCache(db) as cache:
+        cache.put("bad\nname", "x", [1.0])
+    assert main(["stats", str(db)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[1].split()[0] == "bad\\nname"
+
+
+def test_clear_warns_when_checkpoint_is_blocked(filled, capsys):
+    reader = sqlite3.connect(filled)
+    reader.execute("BEGIN")
+    reader.execute("SELECT COUNT(*) FROM embeddings").fetchone()
+    try:
+        assert main(["clear", str(filled), "--model", "hash-512"]) == 0
+    finally:
+        reader.close()
+    captured = capsys.readouterr()
+    assert captured.out.strip() == "removed 1 vector"
+    assert "later checkpoint" in captured.err
