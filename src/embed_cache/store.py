@@ -18,6 +18,8 @@ Dtype = Literal["float32", "float64"]
 
 _TYPECODES: dict[str, str] = {"float32": "f", "float64": "d"}
 _SCHEMA_VERSION = "1"
+# A rowid table, not WITHOUT ROWID: vector blobs are often larger than a page, and SQLite
+# recommends WITHOUT ROWID only for small rows.
 # SQLite's default limit on bound parameters is 999 in older builds; stay well below it.
 _CHUNK = 400
 
@@ -34,7 +36,7 @@ CREATE TABLE IF NOT EXISTS embeddings (
     vector BLOB NOT NULL,
     created_at REAL NOT NULL,
     PRIMARY KEY (model, text_hash)
-) WITHOUT ROWID;
+);
 """
 
 
@@ -82,11 +84,6 @@ def _decode(blob: bytes, dtype: str) -> list[float]:
     return values.tolist()
 
 
-def round_trip(vector: Sequence[float], dtype: Dtype) -> list[float]:
-    """Return ``vector`` exactly as it would come back from the cache."""
-    return _decode(_encode(vector, dtype), dtype)
-
-
 class EmbeddingCache:
     """A persistent store of embedding vectors in a single SQLite file.
 
@@ -104,10 +101,18 @@ class EmbeddingCache:
         self.path = os.fspath(path)
         self.dtype: Dtype = dtype
         self._lock = threading.Lock()
-        self._dims: dict[str, int] = {}
-        self._conn = sqlite3.connect(self.path, check_same_thread=False, timeout=30.0)
+        if self.path != ":memory:":
+            parent = os.path.dirname(os.path.abspath(self.path))
+            os.makedirs(parent, exist_ok=True)
+        try:
+            self._conn = sqlite3.connect(self.path, check_same_thread=False, timeout=30.0)
+        except sqlite3.OperationalError as exc:
+            raise sqlite3.OperationalError(f"{self.path}: {exc}") from exc
         try:
             self._setup()
+        except sqlite3.DatabaseError as exc:
+            self._conn.close()
+            raise type(exc)(f"{self.path}: {exc}") from exc
         except BaseException:
             self._conn.close()
             raise
@@ -146,6 +151,8 @@ class EmbeddingCache:
     def get_many(self, model: str, texts: Sequence[str]) -> list[list[float] | None]:
         """Return the cached vector of each text, or ``None`` where there is none."""
         _check_model(model)
+        for text in texts:
+            _check_text(text)
         hashes = [text_hash(t) for t in texts]
         found: dict[bytes, list[float]] = {}
         with self._lock:
@@ -166,25 +173,26 @@ class EmbeddingCache:
         """Return the cached vector of ``text``, or ``None``."""
         return self.get_many(model, [text])[0]
 
-    def put_many(self, model: str, items: Iterable[tuple[str, Sequence[float]]]) -> None:
+    def put_many(
+        self, model: str, items: Iterable[tuple[str, Sequence[float]]]
+    ) -> list[list[float]]:
         """Store ``(text, vector)`` pairs, replacing any existing vector for the same text.
 
         All vectors are validated before anything is written, so a bad vector leaves the cache
-        unchanged.
+        unchanged. Returns the vectors as stored (rounded to the cache's ``dtype``), in order.
         """
         _check_model(model)
         now = time.time()
         rows = []
         dims = set()
         for text, vector in items:
-            if not isinstance(text, str):
-                raise TypeError(f"texts must be str, not {type(text).__name__}")
+            _check_text(text)
             blob = _encode(vector, self.dtype)
             dim = len(blob) // array.array(_TYPECODES[self.dtype]).itemsize
             dims.add(dim)
             rows.append((model, text_hash(text), dim, self.dtype, blob, now))
         if not rows:
-            return
+            return []
         with self._lock:
             expected = self._model_dim(model)
             if expected is not None:
@@ -200,24 +208,19 @@ class EmbeddingCache:
                     "(model, text_hash, dim, dtype, vector, created_at) VALUES (?, ?, ?, ?, ?, ?)",
                     rows,
                 )
-            self._dims[model] = dims.pop()
+        return [_decode(row[4], self.dtype) for row in rows]
 
-    def put(self, model: str, text: str, vector: Sequence[float]) -> None:
-        """Store one vector."""
-        self.put_many(model, [(text, vector)])
+    def put(self, model: str, text: str, vector: Sequence[float]) -> list[float]:
+        """Store one vector and return it as stored."""
+        return self.put_many(model, [(text, vector)])[0]
 
     def _model_dim(self, model: str) -> int | None:
-        # Caller holds the lock. Re-read from the database when unknown, since another
-        # process may have written to the same file.
-        if model in self._dims:
-            return self._dims[model]
+        # Caller holds the lock. Always read from the database (an indexed lookup): another
+        # process may have cleared the model and refilled it with another dimension.
         row = self._conn.execute(
             "SELECT dim FROM embeddings WHERE model = ? LIMIT 1", (model,)
         ).fetchone()
-        if row is None:
-            return None
-        self._dims[model] = row[0]
-        return row[0]
+        return None if row is None else row[0]
 
     def models(self) -> list[ModelStats]:
         """Return per-model statistics, sorted by model name."""
@@ -255,8 +258,12 @@ class EmbeddingCache:
             sql += " WHERE " + " AND ".join(where)
         with self._lock, self._conn:
             removed = self._conn.execute(sql, params).rowcount
-            self._dims.clear()
         return removed
+
+
+def _check_text(text: str) -> None:
+    if not isinstance(text, str):
+        raise TypeError(f"texts must be str, not {type(text).__name__}")
 
 
 def _check_model(model: str) -> None:

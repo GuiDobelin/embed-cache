@@ -6,7 +6,7 @@ import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from embed_cache.store import EmbeddingCache, round_trip
+from embed_cache.store import EmbeddingCache
 
 EmbedFn = Callable[[list[str]], Sequence[Sequence[float]]]
 
@@ -91,9 +91,8 @@ class CachedEmbedder:
         for start in range(0, len(missing), size):
             batch = missing[start : start + size]
             fresh = self._call(batch)
-            self.cache.put_many(self.model, zip(batch, fresh, strict=True))
-            for text, vector in zip(batch, fresh, strict=True):
-                vectors[text] = round_trip(vector, self.cache.dtype)
+            stored = self.cache.put_many(self.model, zip(batch, fresh, strict=True))
+            vectors.update(zip(batch, stored, strict=True))
 
         return [list(vectors[t]) for t in texts]
 
