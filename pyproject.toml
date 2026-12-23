@@ -1,0 +1,42 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "embed-cache"
+version = "0.1.0"
+description = "Disk cache for text embeddings: wrap any embedding function with a SQLite cache keyed by model and text, so re-indexing and eval runs only embed what changed"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [{ name = "GuiDobelin" }]
+keywords = []
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+embed-cache = "embed_cache.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/GuiDobelin/embed-cache"
+Issues = "https://github.com/GuiDobelin/embed-cache/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/embed_cache"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
