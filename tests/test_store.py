@@ -278,3 +278,23 @@ def test_vacuum_shrinks_file_after_delete(db):
 def test_disk_usage_in_memory():
     with EmbeddingCache(":memory:") as cache:
         assert cache.disk_usage() == 0
+
+
+def test_vacuum_reports_blocked_checkpoint(db):
+    with EmbeddingCache(db) as cache:
+        cache.put_many("m", [(str(i), [1.0] * 64) for i in range(50)])
+        assert cache.vacuum() is True
+        reader = sqlite3.connect(db)
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM embeddings").fetchone()
+        try:
+            cache.delete()
+            assert cache.vacuum() is False
+        finally:
+            reader.close()
+        assert cache.vacuum() is True
+
+
+def test_vacuum_in_memory():
+    with EmbeddingCache(":memory:") as cache:
+        assert cache.vacuum() is True

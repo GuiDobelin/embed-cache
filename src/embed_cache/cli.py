@@ -4,6 +4,7 @@ import os
 import re
 import sqlite3
 import sys
+from pathlib import Path
 
 import embed_cache
 from embed_cache import EmbeddingCache, __version__
@@ -22,11 +23,20 @@ def parse_age(value: str) -> float:
 
 
 def format_bytes(size: int) -> str:
-    for unit in ("B", "KiB", "MiB", "GiB"):
-        if size < 1024 or unit == "GiB":
-            return f"{size} {unit}" if unit == "B" else f"{size:.1f} {unit}"
-        size /= 1024
+    if size < 1024:
+        return f"{size} B"
+    value = float(size)
+    for unit in ("KiB", "MiB", "GiB"):
+        value /= 1024
+        # Compare the rounded value, so 1048575 bytes reads 1.0 MiB and not 1024.0 KiB.
+        if round(value, 1) < 1024 or unit == "GiB":
+            return f"{value:.1f} {unit}"
     raise AssertionError("unreachable")
+
+
+def _printable(name: str) -> str:
+    """Escape control characters so a model name can't break the table layout."""
+    return re.sub(r"[\x00-\x1f\x7f]", lambda m: repr(m[0])[1:-1], name)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -62,9 +72,20 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _open(path: str) -> EmbeddingCache:
-    # Never create a cache file as a side effect of inspecting one.
+    # Never create a cache file, or add cache tables to some other SQLite database, as a side
+    # effect of inspecting one: check read-only first.
     if not os.path.isfile(path):
         raise FileNotFoundError(f"no cache file at {path}")
+    uri = Path(path).resolve().as_uri() + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
+    except sqlite3.DatabaseError as exc:
+        raise ValueError(f"{path} is not an embed-cache file ({exc})") from None
+    finally:
+        conn.close()
+    if not {"meta", "embeddings"} <= tables:
+        raise ValueError(f"{path} is not an embed-cache file")
     return EmbeddingCache(path)
 
 
@@ -87,7 +108,7 @@ def _stats(args: argparse.Namespace) -> None:
         print(f"{args.path}: empty")
         return
     rows = [("MODEL", "VECTORS", "DIM", "SIZE")]
-    rows += [(m.model, str(m.count), str(m.dim), format_bytes(m.bytes)) for m in models]
+    rows += [(_printable(m.model), str(m.count), str(m.dim), format_bytes(m.bytes)) for m in models]
     widths = [max(len(row[i]) for row in rows) for i in range(4)]
     for row in rows:
         print(
@@ -107,9 +128,14 @@ def _clear(args: argparse.Namespace) -> None:
         raise ValueError("--all can't be combined with --model or --older-than")
     with _open(args.path) as cache:
         removed = cache.delete(model=args.model, older_than=args.older_than)
-        if removed:
-            cache.vacuum()
+        compacted = cache.vacuum() if removed else True
     print(f"removed {removed} vector{'s' if removed != 1 else ''}")
+    if not compacted:
+        print(
+            "note: another process is using the cache, so the file will shrink at a later "
+            "checkpoint (run clear or vacuum again when it is idle)",
+            file=sys.stderr,
+        )
 
 
 def main(argv: list[str] | None = None) -> int:

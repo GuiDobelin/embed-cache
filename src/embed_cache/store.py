@@ -18,6 +18,7 @@ Dtype = Literal["float32", "float64"]
 
 _TYPECODES: dict[str, str] = {"float32": "f", "float64": "d"}
 _SCHEMA_VERSION = "1"
+_BUSY_TIMEOUT_MS = 30_000
 # A rowid table, not WITHOUT ROWID: vector blobs are often larger than a page, and SQLite
 # recommends WITHOUT ROWID only for small rows.
 # SQLite's default limit on bound parameters is 999 in older builds; stay well below it.
@@ -105,7 +106,9 @@ class EmbeddingCache:
             parent = os.path.dirname(os.path.abspath(self.path))
             os.makedirs(parent, exist_ok=True)
         try:
-            self._conn = sqlite3.connect(self.path, check_same_thread=False, timeout=30.0)
+            self._conn = sqlite3.connect(
+                self.path, check_same_thread=False, timeout=_BUSY_TIMEOUT_MS / 1000
+            )
         except sqlite3.OperationalError as exc:
             raise sqlite3.OperationalError(f"{self.path}: {exc}") from exc
         try:
@@ -260,19 +263,35 @@ class EmbeddingCache:
             removed = self._conn.execute(sql, params).rowcount
         return removed
 
-    def vacuum(self) -> None:
-        """Rebuild the database file so space freed by :meth:`delete` is returned to the disk."""
+    def vacuum(self) -> bool:
+        """Rebuild the database file so space freed by :meth:`delete` is returned to the disk.
+
+        Returns ``False`` if another connection kept the WAL file from being truncated; the
+        space is then released at a later checkpoint, e.g. the next ``vacuum()``.
+        """
         with self._lock:
+            if self.path == ":memory:":
+                self._conn.execute("VACUUM")
+                return True
             self._conn.execute("VACUUM")
             # In WAL mode the rebuilt pages sit in the -wal file until a checkpoint copies them
-            # back; truncate it so the space is actually released now.
-            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            # back; truncate it so the space is actually released now. SQLite reports a blocked
+            # checkpoint through its result row rather than an error.
+            # A TRUNCATE checkpoint waits for readers through the busy handler; don't make the
+            # caller wait the full 30 s connection timeout for an idle reader to go away.
+            self._conn.execute("PRAGMA busy_timeout = 1000")
+            try:
+                (busy, _, _) = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            finally:
+                self._conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
+        return busy == 0
 
     def disk_usage(self) -> int:
-        """Return the bytes the cache uses on disk, including its WAL file (0 in memory)."""
+        """Return the bytes the cache uses on disk, with its -wal and -shm files (0 in memory)."""
         if self.path == ":memory:":
             return 0
-        return sum(os.path.getsize(p) for p in (self.path, self.path + "-wal") if os.path.exists(p))
+        paths = (self.path, self.path + "-wal", self.path + "-shm")
+        return sum(os.path.getsize(p) for p in paths if os.path.exists(p))
 
 
 def _check_text(text: str) -> None:
